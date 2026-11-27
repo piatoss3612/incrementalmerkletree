@@ -7,6 +7,10 @@ and this project adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+- `PrunableTree::prune` now hashes children at their own level when collapsing leaves
+  or caching a parent, preserving the root for level-dependent hashes.
+
 ## [0.7.2] - 2026-11-25
 
 ### Changed
