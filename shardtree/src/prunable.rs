@@ -319,12 +319,22 @@ where
     /// returned error contains the address of the node where such a conflict occurred.
     #[tracing::instrument()]
     pub fn merge_checked(self, root_addr: Address, other: Self) -> Result<Self, MergeError> {
+        self.merge_with_fold_check(root_addr, other, root_addr)
+    }
+
+    fn merge_with_fold_check(
+        self,
+        root_addr: Address,
+        other: Self,
+        checked_root: Address,
+    ) -> Result<Self, MergeError> {
         /// Pre-condition: `root_addr` must be the address of `t0` and `t1`.
         #[allow(clippy::type_complexity)]
         fn go<H>(
             addr: Address,
             t0: PrunableTree<H>,
             t1: PrunableTree<H>,
+            checked_root: Address,
         ) -> Result<PrunableTree<H>, MergeError>
         where
             H: Hashable + Clone + PartialEq,
@@ -377,12 +387,23 @@ where
                         {
                             let (l_addr, r_addr) =
                                 addr.children().ok_or(MergeError::TreeMalformed(addr))?;
-                            Ok(Tree::unite(
-                                addr.level() - 1,
+                            Tree::unite_at(
+                                addr,
                                 lann.or(rann),
-                                go(l_addr, ll.as_ref().clone(), rl.as_ref().clone())?,
-                                go(r_addr, lr.as_ref().clone(), rr.as_ref().clone())?,
-                            ))
+                                go(
+                                    l_addr,
+                                    ll.as_ref().clone(),
+                                    rl.as_ref().clone(),
+                                    checked_root,
+                                )?,
+                                go(
+                                    r_addr,
+                                    lr.as_ref().clone(),
+                                    rr.as_ref().clone(),
+                                    checked_root,
+                                )?,
+                                addr == checked_root,
+                            )
                         } else {
                             unreachable!()
                         }
@@ -394,7 +415,35 @@ where
             }
         }
 
-        go(root_addr, self, other)
+        go(root_addr, self, other, checked_root)
+    }
+
+    fn can_fold(left: RetentionFlags, right: RetentionFlags) -> bool {
+        left == RetentionFlags::EPHEMERAL
+            && (right & (RetentionFlags::MARKED | RetentionFlags::REFERENCE))
+                == RetentionFlags::EPHEMERAL
+    }
+
+    fn unite_at(
+        address: Address,
+        ann: Option<Arc<H>>,
+        left: Self,
+        right: Self,
+        check_fold: bool,
+    ) -> Result<Self, MergeError> {
+        let child_level = address.level() - 1;
+        // A shard-root annotation may have come from an incomplete scan of a downloaded root.
+        // Check it only when the shard would discard its children, using their immediate hashes.
+        if check_fold {
+            if let (Some(cached), Tree(Node::Leaf { value: lv }), Tree(Node::Leaf { value: rv })) =
+                (&ann, &left, &right)
+            {
+                if Self::can_fold(lv.1, rv.1) && H::combine(child_level, &lv.0, &rv.0) != **cached {
+                    return Err(MergeError::Conflict(address));
+                }
+            }
+        }
+        Ok(Self::unite(child_level, ann, left, right))
     }
 
     /// Unite two nodes by either constructing a new parent node, or, if both nodes are ephemeral
@@ -409,8 +458,7 @@ where
                 // we can prune right-hand leaves that are not marked or reference leaves; if a
                 // leaf is a checkpoint then that information will be propagated to the replacement
                 // leaf
-                if lv.1 == RetentionFlags::EPHEMERAL &&
-                    (rv.1 & (RetentionFlags::MARKED | RetentionFlags::REFERENCE)) == RetentionFlags::EPHEMERAL =>
+                if Self::can_fold(lv.1, rv.1) =>
             {
                 // Use the annotation as the root of the replacement leaf when the caller supplied
                 // one: it is the root of this pair of leaves, which is what `H::combine` would
@@ -899,6 +947,7 @@ where
             into: &PrunableTree<H>,
             subtree: LocatedPrunableTree<H>,
             contains_marked: bool,
+            checked_root: Address,
         ) -> Result<(PrunableTree<H>, Vec<IncompleteAt>), InsertionError>
         where
             H: Hashable + Clone + PartialEq,
@@ -995,7 +1044,7 @@ where
                         // A merge operation can't introduce any new incomplete roots.
                         parent
                             .clone()
-                            .merge_checked(root_addr, subtree.root)
+                            .merge_with_fold_check(root_addr, subtree.root, checked_root)
                             .map_err(InsertionError::from)
                             .map(|tree| (tree, vec![]))
                     }
@@ -1006,27 +1055,39 @@ where
                             .children()
                             .expect("has children because we checked `into` is a parent");
                         if l_addr.contains(&subtree.root_addr) {
-                            let (new_left, incomplete) =
-                                go(l_addr, left.as_ref(), subtree, contains_marked)?;
+                            let (new_left, incomplete) = go(
+                                l_addr,
+                                left.as_ref(),
+                                subtree,
+                                contains_marked,
+                                checked_root,
+                            )?;
                             Ok((
-                                Tree::unite(
-                                    root_addr.level() - 1,
+                                Tree::unite_at(
+                                    root_addr,
                                     ann.clone(),
                                     new_left,
                                     right.as_ref().clone(),
-                                ),
+                                    root_addr == checked_root,
+                                )?,
                                 incomplete,
                             ))
                         } else {
-                            let (new_right, incomplete) =
-                                go(r_addr, right.as_ref(), subtree, contains_marked)?;
+                            let (new_right, incomplete) = go(
+                                r_addr,
+                                right.as_ref(),
+                                subtree,
+                                contains_marked,
+                                checked_root,
+                            )?;
                             Ok((
-                                Tree::unite(
-                                    root_addr.level() - 1,
+                                Tree::unite_at(
+                                    root_addr,
                                     ann.clone(),
                                     left.as_ref().clone(),
                                     new_right,
-                                ),
+                                    root_addr == checked_root,
+                                )?,
                                 incomplete,
                             ))
                         }
@@ -1044,7 +1105,7 @@ where
         );
         let LocatedTree { root_addr, root } = self;
         if root_addr.contains(&subtree.root_addr) {
-            go(*root_addr, root, subtree, contains_marked).map(|(root, incomplete)| {
+            go(*root_addr, root, subtree, contains_marked, *root_addr).map(|(root, incomplete)| {
                 let new_tree = LocatedTree {
                     root_addr: *root_addr,
                     root,
@@ -1205,18 +1266,35 @@ where
     /// Clears the specified retention flags at all positions specified, pruning any branches
     /// that no longer need to be retained.
     pub fn clear_flags(&self, to_clear: BTreeMap<Position, RetentionFlags>) -> Self {
+        self.clear_flags_inner(to_clear, false)
+            .expect("root check is disabled")
+    }
+
+    pub(crate) fn clear_flags_checked(
+        &self,
+        to_clear: BTreeMap<Position, RetentionFlags>,
+    ) -> Result<Self, InsertionError> {
+        self.clear_flags_inner(to_clear, true)
+    }
+
+    fn clear_flags_inner(
+        &self,
+        to_clear: BTreeMap<Position, RetentionFlags>,
+        check_fold: bool,
+    ) -> Result<Self, InsertionError> {
         /// Pre-condition: `root_addr` must be the address of `root`.
         fn go<H>(
             to_clear: &[(Position, RetentionFlags)],
             root_addr: Address,
             root: &PrunableTree<H>,
-        ) -> PrunableTree<H>
+            check_fold: bool,
+        ) -> Result<PrunableTree<H>, MergeError>
         where
             H: Hashable + Clone + PartialEq,
         {
             if to_clear.is_empty() {
                 // nothing to do, so we just return the root
-                root.clone()
+                Ok(root.clone())
             } else {
                 match &root.0 {
                     Node::Parent { ann, left, right } => {
@@ -1231,11 +1309,12 @@ where
                             &to_clear[0..p],
                             &to_clear[p..],
                         );
-                        Tree::unite(
-                            l_addr.level(),
+                        Tree::unite_at(
+                            root_addr,
                             ann.clone(),
-                            go(&to_clear[0..p], l_addr, left),
-                            go(&to_clear[p..], r_addr, right),
+                            go(&to_clear[0..p], l_addr, left, false)?,
+                            go(&to_clear[p..], r_addr, right, false)?,
+                            check_fold,
                         )
                     }
                     Node::Leaf { value: (h, r) } => {
@@ -1250,18 +1329,18 @@ where
                         let cleared = to_clear
                             .iter()
                             .fold(RetentionFlags::empty(), |acc, (_, flags)| acc | *flags);
-                        Tree::leaf((h.clone(), *r & !cleared))
+                        Ok(Tree::leaf((h.clone(), *r & !cleared)))
                     }
-                    Node::Nil => Tree::empty(),
+                    Node::Nil => Ok(Tree::empty()),
                 }
             }
         }
 
         let to_clear = to_clear.into_iter().collect::<Vec<_>>();
-        Self {
+        Ok(Self {
             root_addr: self.root_addr,
-            root: go(&to_clear, self.root_addr, &self.root),
-        }
+            root: go(&to_clear, self.root_addr, &self.root, check_fold)?,
+        })
     }
 
     #[cfg(test)]

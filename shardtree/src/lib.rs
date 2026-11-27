@@ -774,7 +774,8 @@ impl<
                 clear_positions,
             );
 
-            // Prune each affected subtree
+            // Check every affected shard before clearing flags or removing checkpoints.
+            let mut cleared = Vec::with_capacity(clear_positions.len());
             for (subtree_addr, positions) in clear_positions.into_iter() {
                 let to_clear = self
                     .store
@@ -782,11 +783,13 @@ impl<
                     .map_err(ShardTreeError::Storage)?;
 
                 if let Some(to_clear) = to_clear {
-                    let cleared = to_clear.clear_flags(positions);
-                    self.store
-                        .put_shard(cleared)
-                        .map_err(ShardTreeError::Storage)?;
+                    cleared.push(to_clear.clear_flags_checked(positions)?);
                 }
+            }
+            for shard in cleared {
+                self.store
+                    .put_shard(shard)
+                    .map_err(ShardTreeError::Storage)?;
             }
 
             // Now that the leaves have been pruned, actually remove the checkpoints
@@ -1636,12 +1639,10 @@ impl<
                         // if no checkpoint was provided, or if the checkpoint is too far in the past,
                         // remove the mark directly.
                         self.store
-                            .put_shard(
-                                shard.clear_flags(BTreeMap::from([(
-                                    position,
-                                    RetentionFlags::MARKED,
-                                )])),
-                            )
+                            .put_shard(shard.clear_flags_checked(BTreeMap::from([(
+                                position,
+                                RetentionFlags::MARKED,
+                            )]))?)
                             .map_err(ShardTreeError::Storage)?;
                         Ok(true)
                     }
@@ -1678,6 +1679,73 @@ mod tests {
         },
         InsertionError, LocatedPrunableTree, LocatedTree, RetentionFlags, ShardTree, Tree,
     };
+
+    #[test]
+    fn downloaded_root_is_checked_when_a_partial_shard_folds() {
+        let address = Address::from_parts(Level::from(2), 0);
+        let insert = |tree: &mut ShardTree<_, 4, 2>, start, end, checkpoint| {
+            let leaves = (start..end).map(|pos| {
+                let retention = if checkpoint == Some(pos) {
+                    Retention::Checkpoint {
+                        id: pos,
+                        marking: Marking::None,
+                    }
+                } else {
+                    Retention::Ephemeral
+                };
+                ((b'a' + pos as u8) as char, retention)
+            });
+            let batch = LocatedTree::from_iter(
+                Position::from(start)..Position::from(end),
+                Level::from(2),
+                leaves.map(|(leaf, retention)| (leaf.to_string(), retention)),
+            )
+            .unwrap();
+            tree.insert_tree(batch.subtree, batch.checkpoints)
+        };
+
+        for retain_checkpoint in [false, true] {
+            for downloaded_root in ["abcd", "wrong"] {
+                let mut tree = ShardTree::new(MemoryShardStore::empty(), 1);
+                tree.store_mut()
+                    .put_shard(
+                        LocatedTree::from_parts(
+                            address,
+                            Tree::leaf((downloaded_root.to_owned(), RetentionFlags::EPHEMERAL)),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                insert(&mut tree, 2u64, 4, retain_checkpoint.then_some(2)).unwrap();
+                let partial = tree.store().get_shard(address).unwrap().unwrap();
+                assert_matches!(&**partial.root(), crate::Node::Parent { ann: Some(root), .. }
+                    if root.as_str() == downloaded_root);
+
+                let result = insert(&mut tree, 0, 2, None);
+                let result = if retain_checkpoint {
+                    result.unwrap();
+                    insert(&mut tree, 4, 5, Some(4))
+                } else {
+                    result
+                };
+
+                let shard = tree.store().get_shard(address).unwrap().unwrap();
+                if downloaded_root == "abcd" {
+                    result.unwrap();
+                    assert_eq!(shard.root().leaf_value().unwrap(), "abcd");
+                } else {
+                    assert_matches!(
+                        result,
+                        Err(ShardTreeError::Insert(InsertionError::Conflict(at))) if at == address
+                    );
+                    assert_matches!(&**shard.root(), crate::Node::Parent { .. });
+                    if retain_checkpoint {
+                        assert!(tree.store().get_checkpoint(&2).unwrap().is_some());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn shardtree_insertion() {
