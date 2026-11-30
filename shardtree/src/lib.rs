@@ -2584,6 +2584,69 @@ mod tests {
     }
 
     #[test]
+    fn pruning_an_interior_checkpoint_preserves_the_folded_boundary() {
+        let mut tree =
+            ShardTree::<MemoryShardStore<String, usize>, 6, 3>::new(MemoryShardStore::empty(), 1);
+        tree.ensure_retained(16).unwrap();
+        tree.batch_insert(
+            Position::from(0),
+            ("abcdefghij").chars().enumerate().map(|(position, leaf)| {
+                let retention = match position {
+                    1 => Retention::Checkpoint {
+                        id: 10,
+                        marking: Marking::None,
+                    },
+                    3 => Retention::Checkpoint {
+                        id: 16,
+                        marking: Marking::None,
+                    },
+                    9 => Retention::Checkpoint {
+                        id: 20,
+                        marking: Marking::None,
+                    },
+                    _ => Retention::Ephemeral,
+                };
+                (leaf.to_string(), retention)
+            }),
+        )
+        .unwrap();
+
+        // Height 10 is pruned by the first batch. Simulate a previously written
+        // idle checkpoint that refers to its now-folded position.
+        assert!(tree.store.get_checkpoint(&10).unwrap().is_none());
+        tree.store
+            .add_checkpoint(11, Checkpoint::at_position(Position::from(1)))
+            .unwrap();
+        assert_matches!(
+            tree.truncate_to_checkpoint(&11),
+            Err(ShardTreeError::Query(QueryError::CheckpointPruned))
+        );
+        let expected_root = tree.root_at_checkpoint_id(&16).unwrap();
+        assert!(expected_root.is_some());
+
+        // The next batch prunes height 11. The folded leaf still carries
+        // height 16 at its right boundary (position 3).
+        tree.batch_insert(
+            Position::from(10),
+            std::iter::once((
+                "k".to_string(),
+                Retention::Checkpoint {
+                    id: 21,
+                    marking: Marking::None,
+                },
+            )),
+        )
+        .unwrap();
+        assert!(tree.store.get_checkpoint(&11).unwrap().is_none());
+        assert_eq!(
+            tree.store.get_checkpoint(&16).unwrap().unwrap().position(),
+            Some(Position::from(3))
+        );
+        assert!(tree.truncate_to_checkpoint(&16).unwrap());
+        assert_eq!(tree.root_at_checkpoint_id(&16).unwrap(), expected_root);
+    }
+
+    #[test]
     fn truncate_to_checkpoint_fails_within_pruned_subtree() {
         // Regression test: when the checkpoint's position fell in the interior of a
         // pruned subtree (a merged hash node), `truncate_to_position` returned `None`,

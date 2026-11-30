@@ -1240,16 +1240,12 @@ where
                     }
                     Node::Leaf { value: (h, r) } => {
                         trace!("In {:?}, clearing {:?}", root_addr, to_clear);
-                        // A single-position branch descends to the level-0 leaf it targets.
-                        // A folded leaf (a subtree pruned to one annotated node) can hold
-                        // several `to_clear` positions instead. `unite` only folds an
-                        // ephemeral left child under an unmarked right, so a folded leaf
-                        // carries at most the rightmost position's checkpoint flag and never
-                        // a mark. The other positions were already pruned, so clearing the
-                        // union of the requested flags drops the live flag and no-ops the rest.
+                        // A folded leaf carries only the retention flags of its
+                        // right boundary. A request for an interior position
+                        // refers to data that has already been pruned.
                         let cleared = to_clear
-                            .iter()
-                            .fold(RetentionFlags::empty(), |acc, (_, flags)| acc | *flags);
+                            .binary_search_by_key(&root_addr.max_position(), |(pos, _)| *pos)
+                            .map_or(RetentionFlags::empty(), |index| to_clear[index].1);
                         Tree::leaf((h.clone(), *r & !cleared))
                     }
                     Node::Nil => Tree::empty(),
